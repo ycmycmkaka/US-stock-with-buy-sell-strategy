@@ -4,16 +4,19 @@ import os
 import re
 import time
 from pathlib import Path
+from importlib.metadata import version
 
 import pandas as pd
 import pandas_market_calendars as mcal
 import requests
 from yahooquery import Ticker
+import yfinance as yf
 
 
 BASE_DIR = Path(__file__).resolve().parent
 CONFIG_PATH = BASE_DIR / "config.json"
 RESULTS_PATH = BASE_DIR / "results.json"
+OHLCV = ["open", "high", "low", "close", "volume"]
 
 
 def load_config():
@@ -140,19 +143,82 @@ def session_date(value):
         return pd.NaT
 
 
-def normalize_history(history):
+def normalize_history(history, sessions=None):
+    """Normalize each whole bar; never invent or forward-fill market prices."""
     if not isinstance(history, pd.DataFrame):
         return pd.DataFrame()
     df = history.reset_index()
-    required = ["symbol", "date", "open", "high", "low", "close", "volume"]
+    required = ["symbol", "date", *OHLCV]
     if df.empty or not set(required).issubset(df.columns):
         return pd.DataFrame()
     df["date"] = df["date"].map(session_date)
-    df = df.dropna(subset=["symbol", "date"])
-    for col in ["open", "high", "low", "close", "volume"]:
+    df = df.dropna(subset=["symbol", "date"]).copy()
+    # Some chart responses contain event-only rows outside the trading calendar.
+    # Drop only rows that have no OHLCV values AND are not trading sessions.
+    # Do not remove malformed bars on real trading dates.
+    blank = df[OHLCV].isna().all(axis=1)
+    if sessions is not None:
+        df = df.loc[~(blank & ~df["date"].isin(sessions))].copy()
+    for col in OHLCV:
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    return (df.sort_values(["symbol", "date"])
-            .drop_duplicates(["symbol", "date"], keep="last"))
+    # Duplicate daily records: prefer a completely finite record over an
+    # incomplete duplicate, but never combine fields from different records.
+    df["_complete"] = df[OHLCV].map(
+        lambda x: pd.notna(x) and math.isfinite(x)
+    ).all(axis=1)
+    return (df.sort_values(["symbol", "date", "_complete"], kind="stable")
+            .drop_duplicates(["symbol", "date"], keep="last")
+            .drop(columns="_complete").reset_index(drop=True))
+
+
+def download_history_yahooquery(batch, start_date, end_date, sessions):
+    ticker = Ticker(batch, asynchronous=True, max_workers=8, timeout=30)
+    history = ticker.history(start=start_date.strftime("%Y-%m-%d"),
+                             end=end_date.strftime("%Y-%m-%d"),
+                             interval="1d", adj_timezone=True)
+    if not isinstance(history, pd.DataFrame):
+        print(f"Yahooquery returned {type(history).__name__}: {str(history)[:250]}")
+    return normalize_history(history, sessions)
+
+
+def download_history_yfinance(batch, start_date, end_date, sessions):
+    """Independent Yahoo chart client; use a whole unadjusted-OHLCV history."""
+    raw = yf.download(
+        tickers=batch, start=start_date.strftime("%Y-%m-%d"),
+        end=end_date.strftime("%Y-%m-%d"), interval="1d",
+        auto_adjust=False, actions=False, group_by="ticker",
+        threads=4, ignore_tz=True, progress=False, timeout=30,
+        multi_level_index=True,
+    )
+    if not isinstance(raw, pd.DataFrame) or raw.empty:
+        return pd.DataFrame()
+    frames = []
+    for symbol in batch:
+        if isinstance(raw.columns, pd.MultiIndex):
+            if symbol not in raw.columns.get_level_values(0):
+                continue
+            frame = raw[symbol].copy()
+        elif len(batch) == 1:
+            frame = raw.copy()
+        else:
+            continue
+        frame = frame.rename(columns=str.lower)
+        if not set(OHLCV).issubset(frame.columns):
+            continue
+        # yfinance aligns tickers on a shared index and pads dates with NaN.
+        # A partially missing row is retained; any missing interior session
+        # or missing target session still fails history_problem().
+        frame = frame.dropna(subset=OHLCV, how="all")
+        if frame.empty:
+            continue
+        frame = frame[OHLCV].copy()
+        frame.index.name = "date"
+        frame = frame.reset_index()
+        frame["symbol"] = symbol
+        frames.append(frame)
+    if not frames:
+        return pd.DataFrame()
+    return normalize_history(pd.concat(frames, ignore_index=True), sessions)
 
 
 def history_start(period, target):
@@ -176,9 +242,16 @@ def history_problem(frame, target, sessions):
     if frame["date"].iloc[-1] != target:
         return f"latest daily bar is {frame['date'].iloc[-1].date()}, expected {target.date()}"
     # Every bar used by the unchanged calculations must be a valid daily bar.
-    numeric = frame[["open", "high", "low", "close", "volume"]]
-    if not numeric.map(lambda x: pd.notna(x) and math.isfinite(x)).all().all():
-        return "missing or non-finite OHLCV"
+    numeric = frame[OHLCV]
+    valid = numeric.map(lambda x: pd.notna(x) and math.isfinite(x))
+    bad = ~valid.all(axis=1)
+    if bad.any():
+        details = []
+        for idx in frame.index[bad][:5]:
+            fields = ",".join(valid.columns[~valid.loc[idx]].tolist())
+            details.append(f"{frame.loc[idx, 'date'].date()} [{fields}]")
+        return (f"missing or non-finite OHLCV: {int(bad.sum())} bad daily bars; "
+                + ", ".join(details))
     if (frame[["open", "high", "low", "close"]] <= 0).any().any():
         return "non-positive price"
     if (frame["volume"] < 0).any():
@@ -205,21 +278,24 @@ def fetch_histories(symbols, config, target_session=None):
     sessions = mcal.get_calendar("NYSE").schedule(
         start_date=start_date, end_date=target).index.tz_localize(None)
     batch_size = max(1, int(config.get("batch_size_history", 60)))
-    attempts = max(1, int(config.get("history_max_attempts", 4)))
+    attempts = max(2, int(config.get("history_max_attempts", 4)))
     retry_delay = max(0.0, float(config.get("history_retry_delay_seconds", 60)))
     pending = sorted(set(symbols))
     accepted, problems = {}, {}
 
     for attempt in range(1, attempts + 1):
-        print(f"History attempt {attempt}/{attempts}: {len(pending)} symbols; session {target.date()}")
-        for start in range(0, len(pending), batch_size):
-            batch = pending[start:start + batch_size]
+        # Alternate clients. Both use Yahoo Finance, but parse the chart
+        # response independently. Never splice two sources into one ticker.
+        use_fallback = attempt % 2 == 0
+        source = "yfinance" if use_fallback else "yahooquery"
+        download = download_history_yfinance if use_fallback else download_history_yahooquery
+        current_batch_size = min(batch_size, 30) if use_fallback else batch_size
+        print(f"History attempt {attempt}/{attempts} ({source}): "
+              f"{len(pending)} symbols; session {target.date()}")
+        for start in range(0, len(pending), current_batch_size):
+            batch = pending[start:start + current_batch_size]
             try:
-                ticker = Ticker(batch, asynchronous=True, max_workers=8, timeout=30)
-                hist = ticker.history(start=start_date.strftime("%Y-%m-%d"),
-                                      end=end_date.strftime("%Y-%m-%d"),
-                                      interval="1d", adj_timezone=True)
-                df = normalize_history(hist)
+                df = download(batch, start_date, end_date, sessions)
                 if not df.empty:
                     df = df[(df["date"] >= start_date) & (df["date"] <= target)]
                 for symbol in batch:
@@ -680,6 +756,10 @@ def round_or_none(value, digits=1):
 
 def build_results():
     config = load_config()
+    print("Package versions: " + ", ".join(
+        f"{name}={version(name)}" for name in
+        ("pandas", "numpy", "yahooquery", "yfinance", "pandas-market-calendars")
+    ))
     target_session = latest_completed_session()
     print(f"Required completed trading session: {target_session.date()}")
     benchmark_symbol = str(config.get("benchmark_symbol", "SPY")).upper()

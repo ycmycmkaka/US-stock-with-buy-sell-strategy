@@ -1,3 +1,9 @@
-pandas>=2.2.0
-requests>=2.31.0
-yahooquery>=2.3.7
+# Keep the stock-history stack stable across scheduled GitHub Actions runs.
+pandas==2.3.3
+numpy==2.2.6
+requests==2.34.2
+yahooquery==2.4.1
+yfinance==0.2.66
+pandas-market-calendars==5.7.2
+python-dateutil==2.9.0.post0
+curl-cffi==0.13.0
