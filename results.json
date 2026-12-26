@@ -9,10 +9,10 @@
       "CBSH": "missing or unexpected trading sessions: missing=['2026-11-30'] (1 total); unexpected=[] (0 total)",
       "EMBJ": "missing or unexpected trading sessions: missing=['2026-11-16'] (1 total); unexpected=[] (0 total)"
     },
-    "run_id": "51710706305",
+    "run_id": "51883435328",
     "run_attempt": "1"
   },
-  "generated_at": "2026-12-25 02:47 UTC",
+  "generated_at": "2026-12-26 02:31 UTC",
   "method": "Minervini trend + custom RS + liquidity + entry setup scanner",
   "rules": {
     "market_cap_min": 5000000000,
